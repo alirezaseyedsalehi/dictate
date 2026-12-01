@@ -8,4 +8,7 @@ export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 # tool falls back to a legacy codepage and non-Latin text arrives as mojibake.
 export LANG="${LANG:-en_US.UTF-8}"
 export LC_ALL="${LC_ALL:-en_US.UTF-8}"
+# Keep what the run printed: the menu-bar card only sees the exit code.
+exec >>/tmp/dictate-run.log 2>&1
+echo "=== $(date) ==="
 exec node dist/cli.js --hold

@@ -89,16 +89,28 @@ function spokenTextOnly(
  * Dictation is not a reasoning task, and thinking is precisely where this call
  * goes wrong (see spokenTextOnly). Gemini 3 takes discrete levels, 2.5 takes a
  * token budget.
+ *
+ * Returned lowest-first: some Gemini 3 models reject 'minimal' outright with a
+ * 400 ("Thinking level MINIMAL is not supported for this model"), so the next
+ * level down the list is tried on the same model before giving up on it.
  */
-function thinking(model: string): GoogleLanguageModelOptions['thinkingConfig'] {
-  return model.startsWith('gemini-3') ? { thinkingLevel: 'minimal' } : { thinkingBudget: 0 };
+function thinkingOptions(model: string): GoogleLanguageModelOptions['thinkingConfig'][] {
+  return model.startsWith('gemini-3')
+    ? [{ thinkingLevel: 'minimal' }, { thinkingLevel: 'low' }]
+    : [{ thinkingBudget: 0 }];
+}
+
+/** The model refused the thinking setting itself — a per-model config issue. */
+function isUnsupportedThinking(err: Error): boolean {
+  return /thinking (level|budget).*not supported|not supported.*thinking/i.test(err.message);
 }
 
 /** A 5xx — the provider's problem, not this request's, so try another model. */
 function isProviderOutage(err: Error): boolean {
   // Also a hung request (our own timeout) and a model retired for this key
   // ("no longer available to new users") — both are per-model, not per-clip.
-  return /internal error|high demand|overloaded|unavailable|5\d\d|timeout|timed out|aborted|no longer available|not found/i.test(
+  // A spent quota is per-model too: each model has its own free-tier allowance.
+  return /internal error|high demand|overloaded|unavailable|5\d\d|timeout|timed out|aborted|no longer available|not found|quota|rate.?limit|resource.?exhausted|429/i.test(
     `${err.name} ${err.message}`,
   );
 }
@@ -111,6 +123,7 @@ function isProviderOutage(err: Error): boolean {
  */
 function describeFailure(err: Error, megabytes: number): string {
   const raw = err.message;
+  if (/quota|rate.?limit|resource.?exhausted|429/i.test(raw)) return M.quotaExceeded;
   const overloaded = /high demand|overloaded|unavailable|503|timeout|timed out|aborted/i.test(raw);
   const internal = /internal error|500/i.test(raw);
   // Google answers oversized inline audio with a generic 500 rather than a
@@ -148,46 +161,52 @@ export async function transcribeAudio(
   let lastError: Error | undefined;
 
   for (const model of MODEL_CHAIN) {
-    try {
-      const { text, content, finishReason } = await generateText({
-        model: google(model),
-        system: SYSTEM,
-        messages: [
-          {
-            role: 'user',
-            content: [
-              { type: 'text', text: user },
-              { type: 'file', data: audioBase64, mediaType },
-            ],
+    for (const thinkingConfig of thinkingOptions(model)) {
+      try {
+        const { text, content, finishReason } = await generateText({
+          model: google(model),
+          system: SYSTEM,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: user },
+                { type: 'file', data: audioBase64, mediaType },
+              ],
+            },
+          ],
+          maxOutputTokens: 16096,
+          // Dictation has one right answer. Sampling is what lets the model
+          // decide to introduce the transcript instead of just giving it — so 0
+          // is the default, and only an unguided retry (where determinism would
+          // simply repeat the mistake) raises it.
+          temperature: options.retry && !hint ? 0.5 : 0,
+          providerOptions: {
+            google: { thinkingConfig } satisfies GoogleLanguageModelOptions,
           },
-        ],
-        maxOutputTokens: 16096,
-        // Dictation has one right answer. Sampling is what lets the model
-        // decide to introduce the transcript instead of just giving it — so 0
-        // is the default, and only an unguided retry (where determinism would
-        // simply repeat the mistake) raises it.
-        temperature: options.retry && !hint ? 0.5 : 0,
-        providerOptions: {
-          google: { thinkingConfig: thinking(model) } satisfies GoogleLanguageModelOptions,
-        },
-        // One retry, not the default three: the failure this chain exists for
-        // is a model-level 500 that repeats identically, so extra attempts only
-        // add seconds before the fallback that actually works.
-        maxRetries: 1,
-        abortSignal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
-      });
+          // One retry, not the default three: the failure this chain exists for
+          // is a model-level 500 that repeats identically, so extra attempts only
+          // add seconds before the fallback that actually works.
+          maxRetries: 1,
+          abortSignal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
+        });
 
-      if (finishReason === 'content-filter') throw new Error(M.refused);
-      const transcript = spokenTextOnly(content, text).trim();
-      if (!transcript) {
-        throw new Error(M.emptyTranscript);
+        if (finishReason === 'content-filter') throw new Error(M.refused);
+        const transcript = spokenTextOnly(content, text).trim();
+        if (!transcript) {
+          throw new Error(M.emptyTranscript);
+        }
+        return transcript;
+      } catch (err) {
+        lastError = err as Error;
+        // The thinking setting was rejected: try the next level on this model,
+        // and if none is accepted, move on to the next model.
+        if (isUnsupportedThinking(lastError)) continue;
+        // Only a provider-side failure is worth trying elsewhere. A refusal, a
+        // truncation, or a bad clip fails identically on every model.
+        if (!isProviderOutage(lastError)) throw lastError;
+        break;
       }
-      return transcript;
-    } catch (err) {
-      lastError = err as Error;
-      // Only a provider-side failure is worth trying elsewhere. A refusal, a
-      // truncation, or a bad clip fails identically on every model.
-      if (!isProviderOutage(lastError)) throw lastError;
     }
   }
 
