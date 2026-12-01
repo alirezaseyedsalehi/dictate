@@ -14,6 +14,12 @@ import 'dotenv/config';
 import { google, type GoogleLanguageModelOptions } from '@ai-sdk/google';
 import { generateText } from 'ai';
 import { M } from './messages.js';
+import {
+  isResting,
+  rejectsMinimal,
+  rememberNoMinimal,
+  rememberQuotaSpent,
+} from './model-memory.js';
 
 /**
  * Model tiers, best first.
@@ -92,12 +98,25 @@ function spokenTextOnly(
  *
  * Returned lowest-first: some Gemini 3 models reject 'minimal' outright with a
  * 400 ("Thinking level MINIMAL is not supported for this model"), so the next
- * level down the list is tried on the same model before giving up on it.
+ * level is tried on the same model — and remembered, so the next run starts
+ * there instead of paying for the rejection again.
  */
 function thinkingOptions(model: string): GoogleLanguageModelOptions['thinkingConfig'][] {
-  return model.startsWith('gemini-3')
-    ? [{ thinkingLevel: 'minimal' }, { thinkingLevel: 'low' }]
-    : [{ thinkingBudget: 0 }];
+  if (!model.startsWith('gemini-3')) return [{ thinkingBudget: 0 }];
+  return rejectsMinimal(model)
+    ? [{ thinkingLevel: 'low' }]
+    : [{ thinkingLevel: 'minimal' }, { thinkingLevel: 'low' }];
+}
+
+/** A spent quota: per-model, and it will not clear by asking again. */
+function isQuotaSpent(err: Error): boolean {
+  return /quota|rate.?limit|resource.?exhausted|\b429\b/i.test(err.message);
+}
+
+/** A server-side blip worth one more try on the same model. */
+function isTransient(err: Error): boolean {
+  const status = (err as { statusCode?: number }).statusCode;
+  return typeof status === 'number' ? status >= 500 : /internal error|high demand|overloaded|unavailable/i.test(err.message);
 }
 
 /** The model refused the thinking setting itself — a per-model config issue. */
@@ -109,8 +128,7 @@ function isUnsupportedThinking(err: Error): boolean {
 function isProviderOutage(err: Error): boolean {
   // Also a hung request (our own timeout) and a model retired for this key
   // ("no longer available to new users") — both are per-model, not per-clip.
-  // A spent quota is per-model too: each model has its own free-tier allowance.
-  return /internal error|high demand|overloaded|unavailable|5\d\d|timeout|timed out|aborted|no longer available|not found|quota|rate.?limit|resource.?exhausted|429/i.test(
+  return /internal error|high demand|overloaded|unavailable|5\d\d|timeout|timed out|aborted|no longer available|not found/i.test(
     `${err.name} ${err.message}`,
   );
 }
@@ -123,7 +141,7 @@ function isProviderOutage(err: Error): boolean {
  */
 function describeFailure(err: Error, megabytes: number): string {
   const raw = err.message;
-  if (/quota|rate.?limit|resource.?exhausted|429/i.test(raw)) return M.quotaExceeded;
+  if (isQuotaSpent(err)) return M.quotaExceeded;
   const overloaded = /high demand|overloaded|unavailable|503|timeout|timed out|aborted/i.test(raw);
   const internal = /internal error|500/i.test(raw);
   // Google answers oversized inline audio with a generic 500 rather than a
@@ -159,53 +177,70 @@ export async function transcribeAudio(
     : 'Transcribe this voice note.';
 
   let lastError: Error | undefined;
-
-  for (const model of MODEL_CHAIN) {
-    for (const thinkingConfig of thinkingOptions(model)) {
-      try {
-        const { text, content, finishReason } = await generateText({
-          model: google(model),
-          system: SYSTEM,
-          messages: [
-            {
-              role: 'user',
-              content: [
-                { type: 'text', text: user },
-                { type: 'file', data: audioBase64, mediaType },
-              ],
-            },
+  const call = (model: string, thinkingConfig: GoogleLanguageModelOptions['thinkingConfig']) =>
+    generateText({
+      model: google(model),
+      system: SYSTEM,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: user },
+            { type: 'file', data: audioBase64, mediaType },
           ],
-          maxOutputTokens: 16096,
-          // Dictation has one right answer. Sampling is what lets the model
-          // decide to introduce the transcript instead of just giving it — so 0
-          // is the default, and only an unguided retry (where determinism would
-          // simply repeat the mistake) raises it.
-          temperature: options.retry && !hint ? 0.5 : 0,
-          providerOptions: {
-            google: { thinkingConfig } satisfies GoogleLanguageModelOptions,
-          },
-          // One retry, not the default three: the failure this chain exists for
-          // is a model-level 500 that repeats identically, so extra attempts only
-          // add seconds before the fallback that actually works.
-          maxRetries: 1,
-          abortSignal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
-        });
+        },
+      ],
+      maxOutputTokens: 16096,
+      // Dictation has one right answer. Sampling is what lets the model
+      // decide to introduce the transcript instead of just giving it — so 0
+      // is the default, and only an unguided retry (where determinism would
+      // simply repeat the mistake) raises it.
+      temperature: options.retry && !hint ? 0.5 : 0,
+      providerOptions: {
+        google: { thinkingConfig } satisfies GoogleLanguageModelOptions,
+      },
+      // No SDK retries: it would also retry a 429, which on a spent daily
+      // quota only burns seconds. The one retry worth having (a 5xx) is done
+      // by hand below.
+      maxRetries: 0,
+      abortSignal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
+    });
 
-        if (finishReason === 'content-filter') throw new Error(M.refused);
-        const transcript = spokenTextOnly(content, text).trim();
-        if (!transcript) {
-          throw new Error(M.emptyTranscript);
+  // Models whose quota is known to be spent are skipped — unless that is all
+  // of them, in which case asking is better than failing without trying.
+  const awake = MODEL_CHAIN.filter((m) => !isResting(m));
+  const chain = awake.length ? awake : MODEL_CHAIN;
+
+  models: for (const model of chain) {
+    for (const thinkingConfig of thinkingOptions(model)) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const { text, content, finishReason } = await call(model, thinkingConfig);
+          if (finishReason === 'content-filter') throw new Error(M.refused);
+          const transcript = spokenTextOnly(content, text).trim();
+          if (!transcript) {
+            throw new Error(M.emptyTranscript);
+          }
+          return transcript;
+        } catch (err) {
+          lastError = err as Error;
+          if (isUnsupportedThinking(lastError)) {
+            // Try the next thinking level on this model.
+            if ('thinkingLevel' in (thinkingConfig ?? {}) && thinkingConfig?.thinkingLevel === 'minimal') {
+              rememberNoMinimal(model);
+            }
+            break;
+          }
+          if (isQuotaSpent(lastError)) {
+            rememberQuotaSpent(model, lastError.message);
+            continue models;
+          }
+          if (attempt === 0 && isTransient(lastError)) continue;
+          // Only a provider-side failure is worth trying elsewhere. A refusal,
+          // a truncation, or a bad clip fails identically on every model.
+          if (!isProviderOutage(lastError)) throw lastError;
+          continue models;
         }
-        return transcript;
-      } catch (err) {
-        lastError = err as Error;
-        // The thinking setting was rejected: try the next level on this model,
-        // and if none is accepted, move on to the next model.
-        if (isUnsupportedThinking(lastError)) continue;
-        // Only a provider-side failure is worth trying elsewhere. A refusal, a
-        // truncation, or a bad clip fails identically on every model.
-        if (!isProviderOutage(lastError)) throw lastError;
-        break;
       }
     }
   }
