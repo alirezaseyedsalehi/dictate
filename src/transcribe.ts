@@ -24,7 +24,14 @@ import { M } from './messages.js';
  * cheaper model beats no transcript. Lite tiers mis-hear Persian, which is why
  * the good model is tried first rather than last.
  */
-const MODEL_CHAIN = ['gemini-3.6-flash', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite'];
+const MODEL_CHAIN = ['gemini-3.6-flash', 'gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.1-flash-lite'];
+
+/**
+ * How long one model gets before the chain moves on. Under heavy load Gemini
+ * sometimes accepts the request and then never answers — with no limit the
+ * CLI sat on "transcribing…" forever instead of trying the next tier.
+ */
+const MODEL_TIMEOUT_MS = Number(process.env.DICTATE_MODEL_TIMEOUT_MS) || 45_000;
 
 const SYSTEM = `You transcribe spoken voice notes.
 
@@ -89,7 +96,11 @@ function thinking(model: string): GoogleLanguageModelOptions['thinkingConfig'] {
 
 /** A 5xx — the provider's problem, not this request's, so try another model. */
 function isProviderOutage(err: Error): boolean {
-  return /internal error|high demand|overloaded|unavailable|5\d\d/i.test(err.message);
+  // Also a hung request (our own timeout) and a model retired for this key
+  // ("no longer available to new users") — both are per-model, not per-clip.
+  return /internal error|high demand|overloaded|unavailable|5\d\d|timeout|timed out|aborted|no longer available|not found/i.test(
+    `${err.name} ${err.message}`,
+  );
 }
 
 /**
@@ -100,7 +111,7 @@ function isProviderOutage(err: Error): boolean {
  */
 function describeFailure(err: Error, megabytes: number): string {
   const raw = err.message;
-  const overloaded = /high demand|overloaded|unavailable|503/i.test(raw);
+  const overloaded = /high demand|overloaded|unavailable|503|timeout|timed out|aborted/i.test(raw);
   const internal = /internal error|500/i.test(raw);
   // Google answers oversized inline audio with a generic 500 rather than a
   // size error, so length is the first thing to suspect on a big clip.
@@ -163,6 +174,7 @@ export async function transcribeAudio(
         // is a model-level 500 that repeats identically, so extra attempts only
         // add seconds before the fallback that actually works.
         maxRetries: 1,
+        abortSignal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
       });
 
       if (finishReason === 'content-filter') throw new Error(M.refused);

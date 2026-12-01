@@ -52,11 +52,28 @@ export function record(platform: Platform, opts: RecordOptions): Promise<string>
     '-b:a', AUDIO_BITRATE,
     '-application', 'voip',
     '-t', String(opts.maxSeconds),
+    // Progress lines on stdout are the only reliable sign that the microphone
+    // is actually open — see the start cue below.
+    '-progress', 'pipe:1',
+    '-stats_period', '0.1',
     '-y', opts.outPath,
   ]);
 
   let ffErr = '';
-  platform.cue('start'); // audible "recording started", vital with no terminal
+  // Audible "recording started", vital with no terminal. It must wait for
+  // ffmpeg's first progress report: AVFoundation takes ~0.5 s to open the
+  // device, and a cue played at spawn time told people to start talking while
+  // nothing was being captured — their first words were silently lost.
+  let cued = false;
+  const cueStart = () => {
+    if (cued) return;
+    cued = true;
+    platform.cue('start');
+  };
+  // stdout must be drained for the whole recording or ffmpeg blocks on it.
+  ff.stdout.on('data', cueStart);
+  const cueFallback = setTimeout(cueStart, 2000);
+  ff.on('close', () => clearTimeout(cueFallback));
 
   return new Promise((resolve, reject) => {
     let stopped = false;
