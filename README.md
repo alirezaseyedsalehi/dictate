@@ -108,6 +108,7 @@ clip is kept on disk — the most recent, at `/tmp/dictate-last.ogg` — so
 | `DICTATE_KEEP_LAST` | `1` | `0` deletes the audio immediately |
 | `DICTATE_STOP_FILE` | `/tmp/dictate-hold.stop` | how a GUI ends a `--hold` recording |
 | `DICTATE_LAST_CLIP` | `/tmp/dictate-last.ogg` | where the retry clip lives |
+| `DICTATE_MODEL_TIMEOUT_MS` | `45000` | how long one model may take before falling back to the next |
 
 ## How it works
 
